@@ -182,7 +182,6 @@ wss.on('connection', (ws) => {
     if (!r) return;
 
     // Sunucu tarayıcısı: açma / kapama izinli kişilerden, fare-klavye olayları odadaki herkesten
-    if (m.type === 'home-ev') { if (!canControl(r, ws) || !m.ev || typeof m.ev !== 'object') return; r.peers.forEach((p) => { if (p.hf && p !== ws) say(p, { type: 'home-ev', ev: m.ev }); }); return; } // karşıdan tıklama / kaydırma, yayın yapana gider
     if (m.type === 'home-stream') { ws.hf = !!m.on && canControl(r, ws); return; }
     if (m.type === 'sb-open') {
       if (!canControl(r, ws)) return;
