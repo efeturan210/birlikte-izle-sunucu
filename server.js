@@ -376,6 +376,16 @@ wss.on('connection', (ws, req) => {
 
     // Sohbet ve birlikte gezinme olayları odadaki herkese iletilir
     if (m.type !== 'chat' && m.type !== 'sync') return;
+    // Video önerisi: izni olmayan da gönderebilir. Sunucu temiz bir mesaj üretir (isim sunucudan gelir, sahte olamaz); 2 sn'de bir
+    if (m.type === 'sync' && m.kind === 'suggest') {
+      if (Date.now() - (ws.lastSuggest || 0) < 2000) return;
+      const i = String(m.i || ''), t = String(m.t || '').slice(0, 100);
+      if (!/^[\w-]{11}$/.test(i) || !t) return;
+      ws.lastSuggest = Date.now();
+      const out = { type: 'sync', kind: 'suggest', i, t, c: String(m.c || '').slice(0, 60), by: ws.nick || 'Misafir', from: ws.id };
+      r.peers.forEach((p) => say(p, out)); // gönderen de görür
+      return;
+    }
     // İzni olmayanlar gezme/yayın yönetimi olaylarını gönderemez (sadece reklam bildirimi serbest)
     if (m.type === 'sync' && m.kind !== 'ad' && m.kind !== 'ask' && !canControl(r, ws)) return;
     // Gezme / birlikte izleme ile yayın aynı anda açılamaz: aynı anda tek iş yapılır
