@@ -12,6 +12,36 @@ const httpServer = http.createServer((req, res) => {
   const pth = String(req.url || '').split('?')[0];
   if (pth === '/admin' || pth === '/admin/api') return adminHttp(req, res);
   if (pth === '/api/home') return apiHome(req, res);
+  // Web sürümü (PWA): ana ekrana eklenince uygulama gibi açılır
+  if (pth === '/manifest.webmanifest') {
+    res.writeHead(200, { 'Content-Type': 'application/manifest+json; charset=utf-8', 'Cache-Control': 'no-cache' });
+    return res.end(JSON.stringify({
+      name: 'Tablysync', short_name: 'Tablysync', lang: 'tr',
+      start_url: '/ortak', scope: '/', display: 'standalone', orientation: 'any',
+      background_color: '#1e2135', theme_color: '#1e2135',
+      icons: [
+        { src: '/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+        { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+        { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+      ],
+    }));
+  }
+  if (pth === '/sw.js') { // önce ağ, olmazsa önbellek: güncelleme yapınca herkeste hemen yenilenir
+    res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+    return res.end(`const C='bi-web-1';
+self.addEventListener('install',e=>{self.skipWaiting();e.waitUntil(caches.open(C).then(c=>c.addAll(['/ortak','/icon-192.png'])).catch(()=>{}))});
+self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==C).map(x=>caches.delete(x)))).then(()=>self.clients.claim()))});
+self.addEventListener('fetch',e=>{const r=e.request,u=new URL(r.url);if(r.method!=='GET'||u.origin!==location.origin||!(u.pathname==='/ortak'||/^\\/icon-/.test(u.pathname)))return;
+e.respondWith(fetch(r).then(x=>{const cp=x.clone();caches.open(C).then(c=>c.put(r,cp)).catch(()=>{});return x}).catch(()=>caches.match(r)))});`);
+  }
+  const icon = /^\/icon-(192|512)\.png$/.exec(pth);
+  if (icon) {
+    try {
+      const body = fs.readFileSync(path.join(__dirname, 'icon-' + icon[1] + '.png'));
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400' });
+      return res.end(body);
+    } catch {}
+  }
   if (String(req.url || '').split('?')[0] === '/ortak') {
     try {
       const body = fs.readFileSync(path.join(__dirname, 'ortak.html'));
@@ -49,6 +79,7 @@ function ytGet(pathName, params) {
   return new Promise((resolve, reject) => {
     const rq = https.get(u, { timeout: 8000 }, (r) => {
       let b = ''; r.setEncoding('utf8');
+      r.on('error', reject);
       r.on('data', (c) => { b += c; if (b.length > 2e6) r.destroy(new Error('büyük')); });
       r.on('end', () => { try { resolve({ status: r.statusCode, json: JSON.parse(b) }); } catch (e) { reject(e); } });
     });
@@ -91,8 +122,8 @@ function apiHome(req, res) {
   budget.used += cost;
 
   const job = q
-    ? ytGet('search', { part: 'snippet', type: 'video', maxResults: '24', q, regionCode: YT_REGION, fields: 'items(id/videoId,snippet(title,channelTitle))' })
-    : ytGet('videos', { part: 'snippet', chart: 'mostPopular', maxResults: '24', regionCode: YT_REGION, fields: 'items(id,snippet(title,channelTitle))' });
+    ? ytGet('search', { part: 'snippet', type: 'video', maxResults: '50', q, regionCode: YT_REGION, fields: 'items(id/videoId,snippet(title,channelTitle))' })
+    : ytGet('videos', { part: 'snippet', chart: 'mostPopular', maxResults: '50', regionCode: YT_REGION, fields: 'items(id,snippet(title,channelTitle))' });
   job.then(({ status, json }) => {
     if (status !== 200) {
       const e0 = json && json.error;
@@ -160,7 +191,16 @@ const streamerOf = (r) => ({ id: r.streamer || null, nick: r.streamerNick || '' 
 const sendStreamer = (r) => { r.rc = null; r.peers.forEach((p) => { say(p, { type: 'streamer', ...streamerOf(r) }); say(p, { type: 'rc-state', id: null }); }); }; // yayıncı değişince uzaktan kontrol biter
 const sendRc = (r, nick) => r.peers.forEach((p) => say(p, { type: 'rc-state', id: r.rc || null, nick: nick || '' }));
 const canControl = (r, ws) => ws.id === r.owner || r.all || r.allowed.has(ws.id);
-const info = (r) => ({ id: r.id, name: r.name, locked: !!r.hash, count: r.peers.size, max: r.max, thumbAt: r.thumb && !r.hash ? r.thumb.at : 0 });
+const info = (r) => ({ id: r.id, name: r.name, locked: !!r.hash, approve: !!r.approve, count: r.peers.size, max: r.max, thumbAt: r.thumb && !r.hash && !r.approve ? r.thumb.at : 0 });
+// Katılma onayı: onaylı odada giren kişi bekleme listesine alınır, oda sahibi kabul ederse girer (60 sn içinde yanıt yoksa reddedilir)
+const ownerWs = (r) => [...r.peers].find((p) => p.id === r.owner);
+const askOwner = (r, p) => { const o = ownerWs(r); if (o) say(o, { type: 'join-ask', id: p.id, nick: p.nick }); };
+function dropPending(ws) {
+  clearTimeout(ws.pendT);
+  const pr = ws.pendRoom && rooms.get(ws.pendRoom);
+  ws.pendRoom = null;
+  if (pr && pr.pending && pr.pending.delete(ws.id)) { const o = ownerWs(pr); if (o) say(o, { type: 'join-cancel', id: ws.id }); }
+}
 // Sunucu tarayıcısı: uygulamanın (main.js) açtığı gizli bir tarayıcı; görüntüsü JPEG kareleri olarak, girişleri odadakilerden gelir
 let sb = null; // { room, url }
 const sbPeers = () => { const r = sb && rooms.get(sb.room); return r ? [...r.peers] : []; };
@@ -186,17 +226,20 @@ function enter(ws, r) {
 }
 
 function leave(ws) {
+  dropPending(ws); // onay beklerken çıkarsa listeden düşer
   const r = rooms.get(ws.room);
   ws.room = null;
   if (!r) return;
   r.peers.delete(ws);
+  if (r.peers.size < 2) r.browsing = false; // tek kişi kalınca uygulama gezmeden kendisi çıkar; yayın kilitli kalmasın
   if (sb && sb.host === ws) { sb = null; r.peers.forEach((p) => say(p, { type: 'sb-state', on: false })); } // tarayıcıyı çalıştıran çıktı
   if (r.thumb && r.thumb.by === ws.id) r.thumb = null; // yayıncı çıkınca ön izleme de kalkar
   r.allowed.delete(ws.id);
   if (r.rc === ws.id) { r.rc = null; sendRc(r); } // kontrol eden çıktı
   if (r.streamer === ws.id) { r.streamer = null; r.streamerNick = ''; sendStreamer(r); } // yayıncı çıkınca yayın hakkı boşalır
-  if (r.owner === ws.id && r.peers.size) { r.owner = [...r.peers][0].id; sendPerms(r); } // oda sahibi çıkarsa sıradaki devralır
+  if (r.owner === ws.id && r.peers.size) { r.owner = [...r.peers][0].id; sendPerms(r); if (r.pending) r.pending.forEach((p) => askOwner(r, p)); } // oda sahibi çıkarsa sıradaki devralır; bekleyenler yeni sahibe sorulur
   r.peers.forEach((p) => say(p, { type: 'left', id: ws.id }));
+  if (!r.peers.size && r.pending) r.pending.forEach((p) => { clearTimeout(p.pendT); p.pendRoom = null; say(p, { type: 'error', reason: 'yok' }); });
   if (!r.peers.size) { if (sb && sb.room === r.id) { sb = null; wss.emit('sb-close'); } rooms.delete(r.id); }
   broadcastList();
 }
@@ -213,9 +256,11 @@ wss.on('close', () => clearInterval(heartbeat));
 wss.on('connection', (ws, req) => {
   ws.id = crypto.randomBytes(4).toString('hex');
   ws.ip = String((req && (req.headers['x-forwarded-for'] || (req.socket && req.socket.remoteAddress))) || '').split(',')[0].trim();
+  // Dinleyici olmazsa bozuk / aşırı büyük tek bir mesaj bütün sunucuyu (uygulama içindeyse uygulamayı) çökertir
+  ws.on('error', (e) => console.error('Bağlantı hatası:', e.message));
   const bn = banOf(ws.ip);
   if (bn) { say(ws, { type: 'banned', reason: bn.reason, until: bn.until }); setTimeout(() => { try { ws.close(); } catch {} }, 300); return; }
-  ws.on('message', (raw, isBinary) => {
+  const onMessage = (raw, isBinary) => {
     if (isBinary && ws.hf) { const hr = rooms.get(ws.room); if (hr) hr.peers.forEach((p) => { if (p !== ws && p.readyState === 1 && p.bufferedAmount < 1500000) p.send(raw, { binary: true }); }); return; } // ortak anasayfa ekran görüntüsü kareleri
     if (isBinary) { // uzaktaki ev sahibinin gönderdiği sunucu tarayıcısı kareleri: odadakilere aktar
       if (sb && sb.host === ws) { const rr = rooms.get(sb.room); if (rr) rr.peers.forEach((p) => { if (p !== ws && p.readyState === 1 && p.bufferedAmount < 1500000) p.send(raw, { binary: true }); }); }
@@ -245,12 +290,13 @@ wss.on('connection', (ws, req) => {
     // Lobideki biri bir odanın ön izlemesini ister (şifreli odalara verilmez)
     if (m.type === 'thumb-get') {
       const tr = rooms.get(String(m.room));
-      if (tr && !tr.hash && tr.thumb) say(ws, { type: 'thumb', room: tr.id, at: tr.thumb.at, ago: Date.now() - tr.thumb.at, img: tr.thumb.img });
+      if (tr && !tr.hash && !tr.approve && tr.thumb) say(ws, { type: 'thumb', room: tr.id, at: tr.thumb.at, ago: Date.now() - tr.thumb.at, img: tr.thumb.img });
       return;
     }
 
     if (m.type === 'create') {
       if (ws.room) return;
+      dropPending(ws);
       const name = String(m.name || '').trim().slice(0, 30) || 'İsimsiz oda';
       const password = String(m.password || '').slice(0, 50);
       const max = Math.min(Math.max(parseInt(m.max, 10) || 2, 2), MAX_ROOM);
@@ -259,6 +305,8 @@ wss.on('connection', (ws, req) => {
         name,
         max,
         hash: password ? hash(password) : null, // boşsa şifresiz oda
+        approve: m.approve === true, // true ise girmek için oda sahibinin onayı gerekir
+        pending: new Map(), // onay bekleyenler: kimlik -> bağlantı
         peers: new Set(),
         owner: ws.id,
         all: false,
@@ -274,11 +322,24 @@ wss.on('connection', (ws, req) => {
 
     if (m.type === 'join') {
       if (ws.room) return;
+      dropPending(ws); // başka odada beklerken yeni odaya girmeye çalışırsa eski bekleme düşer
       const r = rooms.get(String(m.room));
       if (!r) return say(ws, { type: 'error', reason: 'yok' });
       if (r.peers.size >= r.max) return say(ws, { type: 'error', reason: 'dolu' });
       if (r.hash && !crypto.timingSafeEqual(hash(m.password || ''), r.hash)) {
         return say(ws, { type: 'error', reason: 'sifre' });
+      }
+      if (r.approve && r.peers.size) {
+        if (ws.pendRoom) return; // zaten bekliyor
+        if (r.pending.size >= 5) return say(ws, { type: 'error', reason: 'kalabalik' });
+        ws.pendRoom = r.id;
+        r.pending.set(ws.id, ws);
+        ws.pendT = setTimeout(() => {
+          if (r.pending.delete(ws.id)) { ws.pendRoom = null; say(ws, { type: 'error', reason: 'onaysiz' }); const o = ownerWs(r); if (o) say(o, { type: 'join-cancel', id: ws.id }); }
+        }, 60000);
+        say(ws, { type: 'join-wait', room: r.name });
+        askOwner(r, ws);
+        return;
       }
       return enter(ws, r);
     }
@@ -288,9 +349,22 @@ wss.on('connection', (ws, req) => {
     const r = rooms.get(ws.room);
     if (!r) return;
 
+    // Oda sahibi onay bekleyen birini kabul eder ya da reddeder
+    if (m.type === 'join-answer') {
+      if (ws.id !== r.owner || !r.pending) return;
+      const p = r.pending.get(String(m.id));
+      if (!p) return;
+      r.pending.delete(p.id); clearTimeout(p.pendT); p.pendRoom = null;
+      if (m.allow === true && p.readyState === 1 && !p.room) {
+        if (r.peers.size >= r.max) return say(p, { type: 'error', reason: 'dolu' });
+        return enter(p, r);
+      }
+      return say(p, { type: 'error', reason: 'red' });
+    }
+
     // Sunucu tarayıcısı: açma / kapama izinli kişilerden, fare-klavye olayları odadaki herkesten
     if (m.type === 'home-ev') { if (!canControl(r, ws) || !m.ev || typeof m.ev !== 'object') return; r.peers.forEach((p) => { if (p.hf && p !== ws) say(p, { type: 'home-ev', ev: m.ev }); }); return; } // karşıdan tıklama / kaydırma, yayın yapana gider
-    if (m.type === 'home-stream') { ws.hf = !!m.on && canControl(r, ws); return; }
+    if (m.type === 'home-stream') { ws.hf = false; return; } // ekran görüntüsü akışı kaldırıldı (ortak anasayfa artık sadece liste): eski istemciler yayın açamaz
     if (m.type === 'sb-open') {
       if (!canControl(r, ws)) return;
       const remote = !wss.listenerCount('sb-open'); // Render gibi uygulamasız sunucu: tarayıcı, açan kişinin bilgisayarında çalışır
@@ -414,6 +488,10 @@ wss.on('connection', (ws, req) => {
     }
     if (m.type === 'chat') { m.text = String(m.text || '').slice(0, 500); m.nick = ws.nick; m.id = ws.id; }
     r.peers.forEach((p) => p !== ws && say(p, m));
+  };
+  // Beklenmedik biçimde veri gelirse (ör. ad yerine nesne) sadece o mesaj atlanır
+  ws.on('message', (raw, isBinary) => {
+    try { onMessage(raw, isBinary); } catch (e) { console.error('Mesaj işlenemedi:', e.message); }
   });
 
   ws.on('close', () => leave(ws));
@@ -481,6 +559,8 @@ function adminHttp(req, res) {
   req.on('data', (d) => { body += d; if (body.length > 10000) req.destroy(); });
   req.on('end', () => {
     let m; try { m = JSON.parse(body); } catch { return json(400, { error: 'json' }); }
+    if (!m || typeof m !== 'object') return json(400, { error: 'json' });
+    try {
     const given = crypto.createHash('sha256').update(String(m.token || '')).digest();
     if (!ADMIN_TOKEN || !crypto.timingSafeEqual(given, crypto.createHash('sha256').update(ADMIN_TOKEN).digest())) return json(401, { error: ADMIN_TOKEN ? 'parola' : 'ADMIN_TOKEN ayarlı değil' });
     const find = (id) => [...wss.clients].find((c) => c.id === id);
@@ -495,9 +575,10 @@ function adminHttp(req, res) {
       default: return json(400, { error: 'action' });
     }
     json(200, adminState());
+    } catch (e) { console.error('Yönetici isteği işlenemedi:', e.message); if (!res.headersSent) json(400, { error: 'istek' }); }
   });
 }
-const ADMIN_HTML = `<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Birlikte İzle · Yönetici</title>
+const ADMIN_HTML = `<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tablysync · Yönetici</title>
 <style>
 :root{--bg:#15131f;--panel:#1f1b30;--line:#352f4f;--text:#f4effb;--muted:#a69fc2;--accent:#ffb75e;--accent-text:#2a1a05;--danger:#ff8a8a;--ok:#7ee0c3;--r-lg:22px;--r-md:14px;--r-sm:10px;--glow:rgba(255,183,94,.18)}
 *{box-sizing:border-box}[hidden]{display:none!important}
@@ -599,7 +680,7 @@ input:focus,textarea:focus,button:focus-visible{outline:2px solid var(--accent);
 
 <div id="login">
   <form class="card" id="lf">
-    <div class="wordmark">Birlikte İzle</div>
+    <div class="wordmark">Tablysync</div>
     <div class="muted">Yönetici girişi. Parolayı sunucudaki ADMIN_TOKEN ayarından alırsın.</div>
     <div class="pw"><input id="tk" type="password" placeholder="Yönetici parolası" autocomplete="current-password"><button type="button" class="btn sm" id="eye">Göster</button></div>
     <div class="err" id="lerr"></div>
@@ -609,7 +690,7 @@ input:focus,textarea:focus,button:focus-visible{outline:2px solid var(--accent);
 
 <div class="wrap" id="app" hidden>
   <div class="top">
-    <span class="wordmark">Birlikte İzle</span><span class="tag">Yönetici</span>
+    <span class="wordmark">Tablysync</span><span class="tag">Yönetici</span>
     <span class="sp"></span>
     <span class="live"><span class="dot" id="dot"></span><span id="liveTx">Bağlanıyor…</span></span>
     <button class="btn sm" id="rf" title="Şimdi yenile">Yenile</button>
@@ -734,7 +815,7 @@ function render(){
   var d=S.data;if(!d)return;
   setLive(true);
   var reps=d.reports.length;
-  document.title=(reps?'('+reps+') ':'')+'Birlikte İzle · Yönetici';
+  document.title=(reps?'('+reps+') ':'')+'Tablysync · Yönetici';
   drawTabs();
   if(sigOf('rooms',[d.rooms,S.q]))drawRooms();
   if(sigOf('reps',[d.reports,S.rf]))drawReports();
