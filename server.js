@@ -214,6 +214,8 @@ function broadcastList() {
   wss.clients.forEach((c) => { if (!c.room) say(c, { type: 'rooms', rooms: list }); });
 }
 
+const REJOIN_MS = 3 * 60 * 1000; // kopan kişi bu süre içinde dönerse onaysız girer
+
 function enter(ws, r) {
   const others = [...r.peers];
   ws.room = r.id;
@@ -246,9 +248,13 @@ function leave(ws) {
 
 // Canlılık kontrolü: Cloudflare tüneli ve bazı ağlar sessiz kalan bağlantıyı ~100 sn sonra keser.
 // Düzenli ping bağlantıyı açık tutar (kimse sunucudan atılmaz).
+// Ölü bağlantı temizliği: telefon arka plana alınınca/ağ değişince bağlantı sessizce ölür ve sunucuda "hayalet" olarak odada yer kaplar.
+// Art arda 3 ping'e (~75 sn) yanıt vermeyen bağlantı kapatılır; tarayıcılar ping'e kendiliğinden yanıt verir, normal kullanıcı etkilenmez.
 const heartbeat = setInterval(() => {
   wss.clients.forEach((c) => {
-    try { c.ping(); } catch {} // sadece canlı tut; yanıt vermeyeni atma
+    c.missed = (c.missed || 0) + 1;
+    if (c.missed > 3) { try { c.terminate(); } catch {} return; }
+    try { c.ping(); } catch {}
   });
 }, 25000);
 wss.on('close', () => clearInterval(heartbeat));
@@ -258,6 +264,7 @@ wss.on('connection', (ws, req) => {
   ws.ip = String((req && (req.headers['x-forwarded-for'] || (req.socket && req.socket.remoteAddress))) || '').split(',')[0].trim();
   // Dinleyici olmazsa bozuk / aşırı büyük tek bir mesaj bütün sunucuyu (uygulama içindeyse uygulamayı) çökertir
   ws.on('error', (e) => console.error('Bağlantı hatası:', e.message));
+  ws.on('pong', () => { ws.missed = 0; });
   const bn = banOf(ws.ip);
   if (bn) { say(ws, { type: 'banned', reason: bn.reason, until: bn.until }); setTimeout(() => { try { ws.close(); } catch {} }, 300); return; }
   const onMessage = (raw, isBinary) => {
@@ -283,7 +290,7 @@ wss.on('connection', (ws, req) => {
     }
 
     // Oda açarken ya da katılırken verilen ad; boşsa "Misafir"
-    if (m.type === 'create' || m.type === 'join') ws.nick = String(m.nick || '').trim().slice(0, 20) || 'Misafir';
+    if (m.type === 'create' || m.type === 'join') { ws.nick = String(m.nick || '').trim().slice(0, 20) || 'Misafir'; ws.cid = String(m.cid || '').replace(/[^\w-]/g, '').slice(0, 40); }
 
     if (m.type === 'list') return say(ws, { type: 'rooms', rooms: roomList() });
 
@@ -307,6 +314,7 @@ wss.on('connection', (ws, req) => {
         hash: password ? hash(password) : null, // boşsa şifresiz oda
         approve: m.approve === true, // true ise girmek için oda sahibinin onayı gerekir
         pending: new Map(), // onay bekleyenler: kimlik -> bağlantı
+        recent: new Map(), // bağlantısı kopan (kendi çıkmayan) kişiler: cid -> { at, owner }; kısa süre içinde dönerlerse onay istenmez
         peers: new Set(),
         owner: ws.id,
         all: false,
@@ -325,9 +333,30 @@ wss.on('connection', (ws, req) => {
       dropPending(ws); // başka odada beklerken yeni odaya girmeye çalışırsa eski bekleme düşer
       const r = rooms.get(String(m.room));
       if (!r) return say(ws, { type: 'error', reason: 'yok' });
-      if (r.peers.size >= r.max) return say(ws, { type: 'error', reason: 'dolu' });
+      // Aynı cihaz geri geliyorsa (kimlik aynı) odada duran eski "hayalet" bağlantısı onunla değiştirilir
+      const ghost = ws.cid ? [...r.peers].find((p) => p !== ws && p.cid === ws.cid) : null;
+      if (!ghost && r.peers.size >= r.max) return say(ws, { type: 'error', reason: 'dolu' });
       if (r.hash && !crypto.timingSafeEqual(hash(m.password || ''), r.hash)) {
         return say(ws, { type: 'error', reason: 'sifre' });
+      }
+      // Bağlantısı yakın zamanda kopan (kendi çıkmayan) kişi aynı cihazla geri geliyorsa onay sorulmaz
+      const back = ws.cid && r.recent.get(ws.cid);
+      const fresh = !!back && Date.now() - back.at < REJOIN_MS;
+      if (back) r.recent.delete(ws.cid);
+      if (ghost) {
+        if (r.owner === ghost.id) r.owner = ws.id; // oda sahibiyse sahiplik geri gelen bağlantıya geçer
+        ws.room = r.id; r.peers.add(ws);            // oda boşalıp silinmesin diye geçici eklenir
+        leave(ghost);
+        r.peers.delete(ws); ws.room = null;
+        try { ghost.close(); } catch {}
+        return enter(ws, r);
+      }
+      if (fresh) {
+        const regain = back.owner && r.owner !== ws.id; // oda sahibiyse yetkisi geri gelir
+        if (regain) r.owner = ws.id;
+        enter(ws, r);
+        if (regain) sendPerms(r);
+        return;
       }
       if (r.approve && r.peers.size) {
         if (ws.pendRoom) return; // zaten bekliyor
@@ -494,7 +523,16 @@ wss.on('connection', (ws, req) => {
     try { onMessage(raw, isBinary); } catch (e) { console.error('Mesaj işlenemedi:', e.message); }
   });
 
-  ws.on('close', () => leave(ws));
+  ws.on('close', () => {
+    // Kendi çıkmadıysa (bağlantı koptuysa) kısa süre hatırla: aynı cihaz dönünce onay istenmesin
+    const r = ws.cid && ws.room && rooms.get(ws.room);
+    if (r && r.recent) {
+      const now = Date.now();
+      r.recent.forEach((v, k) => { if (now - v.at > REJOIN_MS) r.recent.delete(k); });
+      r.recent.set(ws.cid, { at: now, owner: r.owner === ws.id });
+    }
+    leave(ws);
+  });
 });
 
 // ============ YÖNETİCİ PANELİ ============
