@@ -507,7 +507,7 @@ wss.on('connection', (ws, req) => {
       return;
     }
     // İzni olmayanlar gezme/yayın yönetimi olaylarını gönderemez (sadece reklam bildirimi serbest)
-    if (m.type === 'sync' && m.kind !== 'ad' && m.kind !== 'ask' && m.kind !== 'mbuf' && m.kind !== 'vbuf' && !canControl(r, ws)) return;
+    if (m.type === 'sync' && m.kind !== 'ad' && m.kind !== 'ask' && m.kind !== 'mbuf' && m.kind !== 'vbuf' && m.kind !== 'cping' && m.kind !== 'cpong' && !canControl(r, ws)) return;
     // Gezme / birlikte izleme ile yayın aynı anda açılamaz: aynı anda tek iş yapılır
     if (m.type === 'sync' && m.kind === 'mode') {
       if (m.mode === 'browser') {
